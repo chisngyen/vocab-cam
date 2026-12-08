@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Vocab Cam">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.json">
+<title>Vocab Cam</title>
+<style>
+  :root { --bg:#0f1115; --fg:#f2f3f5; --mut:#8b9099; --acc:#3d7eff; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.4 -apple-system,system-ui,sans-serif; }
+  body { min-height:100dvh; display:flex; flex-direction:column; padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  .icon-btn { background:none; border:0; color:var(--mut); font-size:15px; padding:6px; }
+  main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:0 12px; gap:12px; }
+  #stage { position:relative; width:100%; max-width:720px; }
+  canvas { width:100%; height:auto; display:block; border-radius:12px; }
+  #hint { color:var(--mut); text-align:center; padding:0 24px; }
+  #status { color:var(--mut); font-size:14px; min-height:20px; text-align:center; }
+  footer { display:flex; gap:10px; padding:12px 16px 16px; }
+  .btn { flex:1; border:0; border-radius:14px; padding:15px; font-size:16px; font-weight:600; color:#fff; background:#262a33; }
+  .btn.primary { background:var(--acc); }
+  .btn:disabled { opacity:.4; }
+  #words { width:100%; max-width:720px; display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .w { background:#1a1d24; border-radius:10px; padding:8px 10px; }
+  .w b { display:block; } .w i { color:var(--mut); font-style:normal; font-size:13px; } .w span { font-size:14px; }
+  dialog { background:#1a1d24; color:var(--fg); border:0; border-radius:16px; width:min(92vw,420px); }
+  dialog p { color:var(--mut); font-size:14px; }
+  dialog textarea { width:100%; height:80px; background:#0f1115; color:var(--fg); border:1px solid #333; border-radius:10px; padding:8px; font:13px ui-monospace,monospace; }
+  dialog .row { display:flex; gap:8px; margin-top:10px; }
+  input[type=file] { display:none; }
+</style>
+</head>
+<body>
+<header><h1>Vocab Cam</h1><button class="icon-btn" id="setBtn">Key</button></header>
+<main>
+  <div id="stage"><canvas id="cv" hidden></canvas></div>
+  <p id="hint">Chụp một tấm ảnh, đồ vật trong ảnh sẽ được gắn nhãn tiếng Anh, phiên âm và nghĩa. Chạm vào nhãn để nghe đọc.</p>
+  <div id="status"></div>
+  <div id="words"></div>
+</main>
+<footer>
+  <button class="btn" id="saveBtn" disabled>Lưu ảnh</button>
+  <button class="btn primary" id="shotBtn">Chụp</button>
+</footer>
+<input type="file" id="file" accept="image/*" capture="environment">
+<dialog id="dlg">
+  <h3 style="margin-top:0">Gemini API key</h3>
+  <p>Chỉ lưu trong máy này. Nhiều key thì cách nhau bằng dấu phẩy, hết lượt key này tự dùng key sau.</p>
+  <textarea id="keyBox" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+  <div class="row">
+    <button class="btn" id="pasteBtn">Dán</button>
+    <button class="btn primary" id="saveKey">Lưu</button>
+  </div>
+</dialog>
+<script>
+const MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+const MAXW = 1024;
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+let items = [], hits = [], photo = null;
+
+const keys = () => (localStorage.getItem('gk') || '').split(',').map(s => s.trim()).filter(Boolean);
+function openKeys() { $('keyBox').value = localStorage.getItem('gk') || ''; $('dlg').showModal(); }
+$('setBtn').onclick = openKeys;
+$('pasteBtn').onclick = async () => { try { $('keyBox').value = (await navigator.clipboard.readText()).trim(); } catch (e) { status('Không đọc được clipboard'); } };
+$('saveKey').onclick = () => { localStorage.setItem('gk', $('keyBox').value.trim()); $('dlg').close(); status(keys().length + ' key đã lưu'); };
+
+function status(t) { $('status').textContent = t; }
+
+$('shotBtn').onclick = () => { if (!keys().length) return openKeys(); $('file').value = ''; $('file').click(); };
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const bmp = await createImageBitmap(f);
+  const s = Math.min(1, MAXW / Math.max(bmp.width, bmp.height));
+  const w = Math.round(bmp.width * s), h = Math.round(bmp.height * s);
+  const off = document.createElement('canvas'); off.width = w; off.height = h;
+  off.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  photo = off; items = []; render();
+  cv.hidden = false; $('hint').hidden = true; $('words').innerHTML = ''; $('saveBtn').disabled = true;
+  status('Đang nhận diện...');
+  const b64 = off.toDataURL('image/jpeg', 0.85).split(',')[1];
+  const t0 = performance.now();
+  try {
+    items = await detect(b64);
+    status(items.length + ' từ · ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s');
+  } catch (err) { status('Lỗi: ' + err.message); return; }
+  render(); list(); $('saveBtn').disabled = !items.length;
+};
+
+async function detect(b64) {
+  const prompt = 'You label photos for a Vietnamese learner of English. List up to 12 distinct, clearly visible physical objects ' +
+    '(prefer useful everyday nouns, skip text on screens). Return a JSON array only: ' +
+    '[{"box_2d":[ymin,xmin,ymax,xmax] normalized 0-1000,"en":"english noun (lowercase, singular)","ipa":"/IPA/","vi":"nghĩa tiếng Việt ngắn"}]';
+  const body = JSON.stringify({
+    contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: 'image/jpeg', data: b64 } }] }],
+    generationConfig: { responseMimeType: 'application/json', thinkingConfig: { thinkingBudget: 0 } }
+  });
+  let last = 'không có key';
+  for (const model of MODELS) for (const k of keys()) {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(k)}`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    if (!r.ok) { last = 'HTTP ' + r.status; if (r.status === 429 || r.status === 403 || r.status >= 500) continue; throw new Error(last); }
+    const j = await r.json();
+    const txt = j.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '[]';
+    const arr = JSON.parse(txt.replace(/^```(json)?|```$/g, ''));
+    return arr.filter(o => Array.isArray(o.box_2d) && o.en);
+  }
+  throw new Error(last + ' (hết lượt mọi key)');
+}
+
+function render() {
+  if (!photo) return;
+  const W = photo.width, H = photo.height;
+  cv.width = W; cv.height = H;
+  ctx.drawImage(photo, 0, 0);
+  hits = [];
+  const fs = Math.max(14, Math.round(W / 38)), pad = Math.round(fs * 0.45), lh = Math.round(fs * 1.2);
+  const placed = [];
+  const sorted = items.map((o, i) => ({ o, i })).sort((a, b) => a.o.box_2d[0] - b.o.box_2d[0]);
+  for (const { o } of sorted) {
+    const [y0, x0, y1, x1] = o.box_2d.map((v, j) => v / 1000 * (j % 2 ? W : H));
+    ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = Math.max(2, W / 400);
+    ctx.setLineDash([fs * 0.5, fs * 0.35]); ctx.strokeRect(x0, y0, x1 - x0, y1 - y0); ctx.setLineDash([]);
+    const lines = [[o.en, `600 ${fs}px -apple-system,system-ui`, '#111'],
+                   [o.ipa || '', `${Math.round(fs * .78)}px -apple-system,system-ui`, '#5b6270'],
+                   [o.vi || '', `${Math.round(fs * .85)}px -apple-system,system-ui`, '#1f5fd6']].filter(l => l[0]);
+    let bw = 0; for (const [t, f] of lines) { ctx.font = f; bw = Math.max(bw, ctx.measureText(t).width); }
+    bw += pad * 2; const bh = lines.length * lh + pad * 1.2;
+    let bx = Math.min(Math.max(4, (x0 + x1) / 2 - bw / 2), W - bw - 4);
+    let by = Math.max(4, y0 - bh - 6);
+    for (let tries = 0; tries < 40 && placed.some(p => bx < p.x + p.w && bx + bw > p.x && by < p.y + p.h && by + bh > p.y); tries++)
+      by = Math.min(H - bh - 4, by + bh / 3);
+    placed.push({ x: bx, y: by, w: bw, h: bh });
+    ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo((x0 + x1) / 2, (y0 + y1) / 2); ctx.lineTo(bx + bw / 2, by + bh / 2); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,.94)'; ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, fs * .5); ctx.fill(); ctx.shadowBlur = 0;
+    lines.forEach(([t, f, c], k) => { ctx.font = f; ctx.fillStyle = c; ctx.textBaseline = 'top'; ctx.fillText(t, bx + pad, by + pad * .6 + k * lh); });
+    hits.push({ x: bx, y: by, w: bw, h: bh, en: o.en });
+  }
+}
+
+function list() {
+  $('words').innerHTML = '';
+  for (const o of items) {
+    const d = document.createElement('div'); d.className = 'w';
+    d.innerHTML = `<b></b><i></i><span></span>`;
+    d.querySelector('b').textContent = o.en; d.querySelector('i').textContent = o.ipa || ''; d.querySelector('span').textContent = o.vi || '';
+    d.onclick = () => say(o.en); $('words').appendChild(d);
+  }
+}
+
+function say(t) { const u = new SpeechSynthesisUtterance(t); u.lang = 'en-US'; speechSynthesis.cancel(); speechSynthesis.speak(u); }
+cv.onclick = e => {
+  const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) * cv.width / r.width, y = (e.clientY - r.top) * cv.height / r.height;
+  const h = hits.find(h => x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h); if (h) say(h.en);
+};
+
+$('saveBtn').onclick = () => cv.toBlob(async b => {
+  const file = new File([b], 'vocab-' + Date.now() + '.jpg', { type: 'image/jpeg' });
+  if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch (e) {} }
+  else { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = file.name; a.click(); }
+}, 'image/jpeg', 0.92);
+</script>
+</body>
+</html>
